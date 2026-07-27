@@ -1,26 +1,18 @@
-//! xwmborders — draws rounded borders around every visible window.
+//! xwmborders — rounded borders around every visible window.
 //!
-//! X11 window managers that leave decoration to a compositor (i3, bspwm, dwm,
-//! openbox …) end up with square borders that picom's `corner-radius` clips at
-//! the corners. The usual fix is to draw the borders yourself, in an overlay
-//! stacked above everything: a screen-sized, input-transparent, override-redirect
-//! ARGB window. That is what this is.
-//!
-//! Unlike xborders it borders *all* windows, the focused one in its own colour,
-//! and it repaints only the thin bands the borders actually occupy — a window
-//! drag damages a few thousand pixels instead of the whole screen, which keeps
-//! the compositor from recompositing everything each frame.
-//!
-//! Everything it needs comes from EWMH, so it is not tied to any one WM.
+//! A screen-sized, input-transparent, override-redirect ARGB overlay stacked
+//! above everything, on which a rounded rectangle is stroked per window. Exists
+//! because picom's `corner-radius` clips the square borders a WM draws. Reads
+//! only EWMH, so it is not tied to any one WM.
 
 use std::error::Error;
 
-use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use x11rb::connection::Connection;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
     ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, GetPropertyReply, ImageFormat,
     ImageOrder, MapState, PropMode, StackMode, Window, WindowClass,
 };
@@ -55,47 +47,38 @@ enum Mode {
     Outside,
 }
 
-#[derive(Clone, Copy)]
-struct Rgba {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-}
-
 struct Config {
     width: f32,
     radius: f32,
-    active: Rgba,
-    inactive: Rgba,
+    active: Color,
+    inactive: Color,
     mode: Mode,
-    /// Border a window that is the only one on its monitor. Off by default:
-    /// with i3's `smart_gaps on` a lone window sits flush against the screen
-    /// edge, and a border there is a line pinned to the edge of the display.
     draw_alone: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            width: 1.0,
+            width: 2.0,
             radius: 20.0,
-            active: Rgba { r: 255, g: 255, b: 255, a: 0xCC },
-            inactive: Rgba { r: 255, g: 255, b: 255, a: 0x33 },
+            active: Color::from_rgba8(255, 255, 255, 0xCC),
+            inactive: Color::from_rgba8(255, 255, 255, 0x33),
             mode: Mode::Inside,
             draw_alone: false,
         }
     }
 }
 
-fn parse_rgba(s: &str) -> Result<Rgba, String> {
+fn parse_color(s: &str) -> Result<Color, String> {
     let h = s.strip_prefix('#').unwrap_or(s);
     let byte = |i: usize| {
-        u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("`{s}` is not a hex colour"))
+        h.get(i..i + 2)
+            .and_then(|b| u8::from_str_radix(b, 16).ok())
+            .ok_or_else(|| format!("`{s}` is not a hex colour"))
     };
     match h.len() {
-        6 => Ok(Rgba { r: byte(0)?, g: byte(2)?, b: byte(4)?, a: 0xFF }),
-        8 => Ok(Rgba { r: byte(0)?, g: byte(2)?, b: byte(4)?, a: byte(6)? }),
+        6 => Ok(Color::from_rgba8(byte(0)?, byte(2)?, byte(4)?, 0xFF)),
+        8 => Ok(Color::from_rgba8(byte(0)?, byte(2)?, byte(4)?, byte(6)?)),
         _ => Err(format!("`{s}` must be #RRGGBB or #RRGGBBAA")),
     }
 }
@@ -107,15 +90,18 @@ USAGE:
     xwmborders [OPTIONS]
 
 OPTIONS:
-    --width <PX>          Border thickness (default 1)
-    --radius <PX>         Corner radius; match your compositor's (default 20)
-    --active <#RRGGBBAA>  Focused window's colour (default #FFFFFFCC)
+    --width <PX>            Border thickness (default 1)
+    --radius <PX>           Corner radius; match your compositor's (default 20)
+    --active <#RRGGBBAA>    Focused window's colour (default #FFFFFFCC)
     --inactive <#RRGGBBAA>  Every other window's colour (default #FFFFFF33)
-    --mode <MODE>         inside | center | outside — where the border sits
-                          relative to the window edge (default inside)
-    --draw-alone          Also border a window that is alone on its monitor.
-                          Off by default, to match `smart_gaps on`.
-    -h, --help            Show this help
+    --mode <MODE>           inside | center | outside — where the border sits
+                            relative to the window edge (default inside)
+    --draw-alone            Also border a window alone on its monitor.
+                            Off by default, to match `smart_gaps on`.
+    -h, --help              Show this help
+
+Needs a running compositor, which must be told to leave the overlay alone —
+in picom.conf, exempt `class_g = 'xwmborders'` from corner-radius and opacity.
 ";
 
 fn parse_args() -> Result<Config, String> {
@@ -126,8 +112,8 @@ fn parse_args() -> Result<Config, String> {
         match arg.as_str() {
             "--width" => cfg.width = value()?.parse().map_err(|_| "bad --width")?,
             "--radius" => cfg.radius = value()?.parse().map_err(|_| "bad --radius")?,
-            "--active" => cfg.active = parse_rgba(&value()?)?,
-            "--inactive" => cfg.inactive = parse_rgba(&value()?)?,
+            "--active" => cfg.active = parse_color(&value()?)?,
+            "--inactive" => cfg.inactive = parse_color(&value()?)?,
             "--mode" => {
                 cfg.mode = match value()?.as_str() {
                     "inside" => Mode::Inside,
@@ -149,8 +135,8 @@ fn parse_args() -> Result<Config, String> {
 
 // ---------------------------------------------------------------- geometry
 
-/// A border to draw, in root coordinates. These are the *path* coordinates —
-/// the stroke straddles them, extending `width / 2` to either side.
+/// A border in root coordinates. These are the *path* coordinates — the stroke
+/// straddles them, extending `width / 2` to either side.
 #[derive(Clone, Copy, PartialEq)]
 struct Border {
     x: f32,
@@ -176,40 +162,42 @@ impl Rect {
         let y1 = (self.y + self.h).min(sh);
         (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
     }
+
+    fn contains_point(self, x: f32, y: f32) -> bool {
+        x >= self.x as f32
+            && x < (self.x + self.w) as f32
+            && y >= self.y as f32
+            && y < (self.y + self.h) as f32
+    }
 }
 
-/// Every region the stroke of `b` can touch: a thin strip along each side, plus
-/// a square at each corner. Repainting these instead of the border's whole
-/// bounding box is what keeps damage — and so the compositor's work —
-/// proportional to the border rather than to the window.
+/// Every region the stroke of `b` can touch: a thin strip per side plus a square
+/// per corner. Repainting these instead of the whole bounding box is what keeps
+/// damage — and so the compositor's work — proportional to the border.
 ///
-/// The corner squares are not optional. A rounded corner's arc sweeps diagonally
-/// across a `radius`-sized region, so at 45° the stroke sits `0.29 * radius` away
-/// from the window edge — well outside a strip only as thick as the border.
+/// The corner squares are not optional: a rounded corner's arc sweeps diagonally
+/// to `0.29 * radius` from the window edge, far outside a strip only as thick as
+/// the border.
 fn bands(b: &Border, width: f32, radius: f32) -> Vec<Rect> {
-    // One pixel of slack on each side for antialiasing.
-    let pad = width / 2.0 + 1.0;
+    let pad = width / 2.0 + 1.0; // a pixel of slack for antialiasing
     let t = (width + 2.0 * pad).ceil() as i32;
     let x = (b.x - pad).floor() as i32;
     let y = (b.y - pad).floor() as i32;
     let w = (b.w + 2.0 * pad).ceil() as i32;
     let h = (b.h + 2.0 * pad).ceil() as i32;
 
-    // How far in from the corner the arc reaches, clamped like the path itself.
     let r = radius.min(b.w / 2.0).min(b.h / 2.0).max(0.0);
     let c = (r + pad).ceil() as i32 + 1;
 
-    // Too small for the strips and squares to be worth separating.
+    // Too small to be worth splitting up.
     if w <= 2 * c || h <= 2 * c {
         return vec![Rect { x, y, w, h }];
     }
     vec![
-        // Sides.
         Rect { x, y, w, h: t },
         Rect { x, y: y + h - t, w, h: t },
         Rect { x, y, w: t, h },
         Rect { x: x + w - t, y, w: t, h },
-        // Corners.
         Rect { x, y, w: c, h: c },
         Rect { x: x + w - c, y, w: c, h: c },
         Rect { x, y: y + h - c, w: c, h: c },
@@ -225,8 +213,7 @@ fn rounded_rect_path(b: &Border, radius: f32) -> Option<tiny_skia::Path> {
         pb.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
         return pb.finish();
     }
-    // Circular arcs as cubics; 0.5523 is the standard control-point ratio.
-    let k = r * 0.552_284_75;
+    let k = r * 0.552_284_8; // circular arcs as cubics
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
     pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
@@ -241,6 +228,16 @@ fn rounded_rect_path(b: &Border, radius: f32) -> Option<tiny_skia::Path> {
 }
 
 // ---------------------------------------------------------------- the overlay
+
+type PropCookie<'a> = x11rb::cookie::Cookie<'a, RustConnection, GetPropertyReply>;
+
+fn atoms_of(cookie: PropCookie<'_>) -> Vec<u32> {
+    cookie
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().map(|v| v.collect()))
+        .unwrap_or_default()
+}
 
 struct App {
     conn: RustConnection,
@@ -263,8 +260,8 @@ impl App {
         let (sw, sh) = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
         let lsb_first = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
 
-        // A 32-bit TrueColor visual is what makes the overlay translucent; it is
-        // also why the compositor is a hard requirement.
+        // The 32-bit visual is what makes the overlay translucent, and is why a
+        // compositor is a hard requirement.
         let visual = screen
             .allowed_depths
             .iter()
@@ -290,7 +287,7 @@ impl App {
             WindowClass::INPUT_OUTPUT,
             visual,
             &CreateWindowAux::new()
-                // Transparent background: ClearArea then erases borders for us.
+                // Transparent background, so ClearArea erases borders for us.
                 .background_pixel(0)
                 .border_pixel(0)
                 .colormap(colormap)
@@ -299,39 +296,19 @@ impl App {
                 .event_mask(EventMask::EXPOSURE),
         )?;
 
-        // Click-through: an empty input region means pointer events fall to
-        // whatever is underneath.
+        // Click-through: an empty input region drops pointer events through.
         conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[])?;
 
         // Identification, so compositor rules can single the overlay out.
-        conn.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"xwmborders\0xwmborders\0",
-        )?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            b"xwmborders",
-        )?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            win,
-            atoms._NET_WM_NAME,
-            atoms.UTF8_STRING,
-            b"xwmborders",
-        )?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            win,
-            atoms.WM_WINDOW_ROLE,
-            AtomEnum::STRING,
-            b"xwmborders",
-        )?;
+        let props: [(Atom, Atom, &[u8]); 4] = [
+            (AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), b"xwmborders\0xwmborders\0"),
+            (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), b"xwmborders"),
+            (atoms._NET_WM_NAME, atoms.UTF8_STRING, b"xwmborders"),
+            (atoms.WM_WINDOW_ROLE, AtomEnum::STRING.into(), b"xwmborders"),
+        ];
+        for (prop, ty, value) in props {
+            conn.change_property8(PropMode::REPLACE, win, prop, ty, value)?;
+        }
         conn.change_property32(
             PropMode::REPLACE,
             win,
@@ -342,12 +319,10 @@ impl App {
 
         let gc = conn.generate_id()?;
         conn.create_gc(gc, win, &CreateGCAux::new())?;
-
         conn.map_window(win)?;
 
         // SubstructureNotify on the root reports map/unmap/move/restack for every
-        // top-level, which in a reparenting WM means every frame. Property changes
-        // cover focus and the client list.
+        // top-level; property changes cover focus and the client list.
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(
@@ -361,20 +336,16 @@ impl App {
         Ok(App { conn, root, win, gc, atoms, cfg, sw, sh, lsb_first, prev: Vec::new() })
     }
 
-    fn prop32(&self, win: Window, prop: u32) -> Vec<u32> {
-        self.conn
-            .get_property(false, win, prop, AtomEnum::ANY, 0, u32::MAX)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|v| v.collect()))
-            .unwrap_or_default()
+    fn prop32(&self, win: Window, prop: Atom) -> Vec<u32> {
+        match self.conn.get_property(false, win, prop, AtomEnum::ANY, 0, u32::MAX) {
+            Ok(cookie) => atoms_of(cookie),
+            Err(_) => Vec::new(),
+        }
     }
 
-    /// Monitor rectangles, so "alone on a workspace" can be judged per screen —
-    /// on a multi-monitor setup each monitor shows its own workspace.
+    /// Monitor rectangles. RandR is optional; one big screen is a fine fallback.
     fn monitors(&self) -> Vec<Rect> {
-        let monitors = self
-            .conn
+        self.conn
             .randr_get_monitors(self.root, true)
             .ok()
             .and_then(|c| c.reply().ok())
@@ -389,13 +360,8 @@ impl App {
                     })
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
-        // RandR is optional; one big screen is a fine fallback.
-        if monitors.is_empty() {
-            vec![Rect { x: 0, y: 0, w: self.sw, h: self.sh }]
-        } else {
-            monitors
-        }
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| vec![Rect { x: 0, y: 0, w: self.sw, h: self.sh }])
     }
 
     /// Every window that should get a border, in draw order (focused last, so it
@@ -404,9 +370,9 @@ impl App {
         let clients = self.prop32(self.root, self.atoms._NET_CLIENT_LIST);
         let active = self.prop32(self.root, self.atoms._NET_ACTIVE_WINDOW).first().copied();
 
-        // Pipeline every request for every window and gather the replies after,
-        // so the cost is one round trip rather than one per request. Windows can
-        // die between the client list and the reply; those just drop out.
+        // Send every request for every window before reading any reply, so this
+        // costs one round trip rather than one per window. Windows can die in
+        // between; those simply drop out.
         let pending: Vec<_> = clients
             .iter()
             .filter_map(|&w| {
@@ -433,15 +399,9 @@ impl App {
             if attrs.map_state != MapState::VIEWABLE || attrs.override_redirect {
                 continue;
             }
-            let atoms_of = |c: x11rb::cookie::Cookie<'_, RustConnection, GetPropertyReply>| {
-                c.reply()
-                    .ok()
-                    .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
-                    .unwrap_or_default()
-            };
+            // Fullscreen has no visible edge to trace; hidden (a tabbed or stacked
+            // sibling) is not on screen at all.
             let state = atoms_of(state);
-            // A fullscreen window has no visible edge to trace, and a hidden one
-            // (a tabbed/stacked sibling) is not on screen at all.
             if state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
                 || state.contains(&self.atoms._NET_WM_STATE_HIDDEN)
             {
@@ -457,8 +417,7 @@ impl App {
                 continue;
             }
 
-            // Shift the path so the stroke lands where the mode asks: centred on
-            // the window edge, or fully inside/outside it.
+            // Shift the path so the stroke lands where the mode asks.
             let inset = match self.cfg.mode {
                 Mode::Inside => self.cfg.width / 2.0,
                 Mode::Center => 0.0,
@@ -477,18 +436,14 @@ impl App {
         // own workspace, so one window here and one there means both are alone.
         if !self.cfg.draw_alone {
             let monitors = self.monitors();
-            let monitor_of = |b: &Border| {
-                let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
-                monitors.iter().position(|m| {
-                    cx >= m.x as f32
-                        && cx < (m.x + m.w) as f32
-                        && cy >= m.y as f32
-                        && cy < (m.y + m.h) as f32
-                })
-            };
             // One extra bucket for windows whose centre is off every monitor.
+            let bucket = |b: &Border| {
+                monitors
+                    .iter()
+                    .position(|m| m.contains_point(b.x + b.w / 2.0, b.y + b.h / 2.0))
+                    .unwrap_or(monitors.len())
+            };
             let mut counts = vec![0usize; monitors.len() + 1];
-            let bucket = |b: &Border| monitor_of(b).unwrap_or(monitors.len());
             for b in &out {
                 counts[bucket(b)] += 1;
             }
@@ -499,11 +454,22 @@ impl App {
         out
     }
 
-    /// Repaint `dirty`. Every border is re-stroked into each dirty band rather
-    /// than only the one that changed, so overlapping borders survive: the band
-    /// is uploaded whole and would otherwise erase its neighbours.
+    /// Repaint `dirty`. Every border is re-stroked into each band, not just the
+    /// one that changed: bands are uploaded whole and would otherwise erase an
+    /// overlapping neighbour's border.
     fn paint(&mut self, borders: &[Border], dirty: &[Rect]) -> Result<(), Box<dyn Error>> {
         let stroke = Stroke { width: self.cfg.width, ..Default::default() };
+        let paint_for = |active: bool| Paint {
+            shader: tiny_skia::Shader::SolidColor(if active {
+                self.cfg.active
+            } else {
+                self.cfg.inactive
+            }),
+            anti_alias: true,
+            ..Default::default()
+        };
+        let (active_paint, inactive_paint) = (paint_for(true), paint_for(false));
+
         for rect in dirty {
             let Some(rect) = rect.clamp(self.sw, self.sh) else { continue };
             let Some(mut pixmap) = Pixmap::new(rect.w as u32, rect.h as u32) else { continue };
@@ -511,20 +477,16 @@ impl App {
 
             for b in borders {
                 let Some(path) = rounded_rect_path(b, self.cfg.radius) else { continue };
-                let c = if b.active { self.cfg.active } else { self.cfg.inactive };
-                let mut paint = Paint::default();
-                paint.set_color(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
-                paint.anti_alias = true;
-                pixmap.stroke_path(&path, &paint, &stroke, shift, None);
+                let paint = if b.active { &active_paint } else { &inactive_paint };
+                pixmap.stroke_path(&path, paint, &stroke, shift, None);
             }
 
-            // tiny-skia gives premultiplied RGBA, which is what a compositor
-            // wants; X wants the channels in the visual's order.
+            // tiny-skia gives premultiplied RGBA; X wants the visual's order.
             let mut data = pixmap.take();
             for px in data.chunks_exact_mut(4) {
                 px.swap(0, 2); // RGBA -> BGRA
                 if !self.lsb_first {
-                    px.reverse(); // BGRA -> ARGB for a big-endian server
+                    px.reverse(); // BGRA -> ARGB, big-endian server
                 }
             }
             self.conn.put_image(
@@ -553,23 +515,18 @@ impl App {
             self.conn.clear_area(false, self.win, 0, 0, self.sw as u16, self.sh as u16)?;
             borders.iter().flat_map(|b| bands(b, self.cfg.width, self.cfg.radius)).collect()
         } else {
-            // Bands of what changed, on both sides of the transition: the old
-            // position has to be erased, the new one drawn.
-            let changed_old = self.prev.iter().filter(|b| !borders.contains(b));
-            let changed_new = borders.iter().filter(|b| !self.prev.contains(b));
-            let changed: Vec<Rect> =
-                changed_old.chain(changed_new).flat_map(|b| bands(b, self.cfg.width, self.cfg.radius)).collect();
-            for r in &changed {
-                if let Some(r) = r.clamp(self.sw, self.sh) {
-                    self.conn.clear_area(
-                        false,
-                        self.win,
-                        r.x as i16,
-                        r.y as i16,
-                        r.w as u16,
-                        r.h as u16,
-                    )?;
-                }
+            // Both sides of the transition: the old position has to be erased,
+            // the new one drawn.
+            let changed: Vec<Rect> = self
+                .prev
+                .iter()
+                .filter(|b| !borders.contains(b))
+                .chain(borders.iter().filter(|b| !self.prev.contains(b)))
+                .flat_map(|b| bands(b, self.cfg.width, self.cfg.radius))
+                .collect();
+            for r in changed.iter().filter_map(|r| r.clamp(self.sw, self.sh)) {
+                self.conn
+                    .clear_area(false, self.win, r.x as i16, r.y as i16, r.w as u16, r.h as u16)?;
             }
             changed
         };
@@ -580,14 +537,15 @@ impl App {
         Ok(())
     }
 
-    /// Keep the overlay above everything. An override-redirect window is outside
-    /// the WM's stacking policy, so anything newly mapped or restacked lands on
-    /// top of it until we raise ourselves back.
+    /// An override-redirect window is outside the WM's stacking policy, so
+    /// anything newly mapped lands on top of it until we raise ourselves back.
     fn ensure_on_top(&self) -> Result<(), Box<dyn Error>> {
         let tree = self.conn.query_tree(self.root)?.reply()?;
         if tree.children.last() != Some(&self.win) {
-            self.conn
-                .configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+            self.conn.configure_window(
+                self.win,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?;
             self.conn.flush()?;
         }
         Ok(())
@@ -600,9 +558,9 @@ impl App {
             let mut full = false;
             let mut restack = false;
 
-            // Block for one event, then drain whatever else is queued: a window
-            // drag arrives as a burst of ConfigureNotify, and collapsing the burst
-            // into a single repaint is most of what keeps this cheap.
+            // Block for one event, then drain the queue. A drag arrives as a burst
+            // of ConfigureNotify, and collapsing it into one repaint is most of
+            // what keeps this cheap.
             let mut event = Some(self.conn.wait_for_event()?);
             while let Some(ev) = event.take() {
                 match ev {
@@ -610,8 +568,8 @@ impl App {
                         redraw = true;
                         full = true;
                     }
+                    // Screen resized — a monitor came or went.
                     Event::ConfigureNotify(e) if e.window == self.root => {
-                        // Screen resized (a monitor came or went).
                         self.sw = e.width as i32;
                         self.sh = e.height as i32;
                         self.conn.configure_window(
@@ -666,11 +624,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match App::new(cfg).and_then(|mut app| app.run()) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("xwmborders: {e}");
-            std::process::exit(1);
-        }
+    if let Err(e) = App::new(cfg).and_then(|mut app| app.run()) {
+        eprintln!("xwmborders: {e}");
+        std::process::exit(1);
     }
 }
