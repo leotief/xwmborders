@@ -2,21 +2,21 @@
 
 Rounded borders around **every** window on X11, focused one brighter.
 
-![Two adjacent windows, each with a rounded border following the compositor's
+![Two windows, each with a rounded border following the compositor's
 corner radius — the focused one on the right drawn bright, the unfocused one on
 the left dim](borders.png)
 
-If your WM draws borders and picom rounds your corners, the two fight: picom
+If i3 draws borders and picom rounds the corners, the two fight: picom
 clips the corners off the WM's square border, so you get edges that vanish at
 every corner. This draws the borders itself, in an overlay above everything, so
-they actually follow the rounding.
+they follow the rounding.
 
 Not i3-specific — it just reads EWMH, so any compliant WM works.
 
 ## Install
 
 **Download a binary** from the [releases page](https://github.com/leotief/xwmborders/releases).
-It's static apart from libc, so there's nothing to install alongside it:
+There's nothing to install alongside it:
 
     chmod +x xwmborders
     mv xwmborders ~/.local/bin/
@@ -31,8 +31,7 @@ binary and nothing will happen when you start it.
     cargo install --path .
 
 That builds in release mode and puts the binary in `~/.cargo/bin`, which is
-already on your PATH if you installed Rust with rustup. Re-run it after pulling
-changes — it copies the binary, it doesn't link to it.
+already on your PATH if you installed Rust with rustup.
 
 ## Usage
 
