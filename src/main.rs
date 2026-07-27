@@ -160,7 +160,12 @@ impl Rect {
         let y0 = self.y.max(0);
         let x1 = (self.x + self.w).min(sw);
         let y1 = (self.y + self.h).min(sh);
-        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+        (x1 > x0 && y1 > y0).then_some(Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
     }
 
     fn contains_point(self, x: f32, y: f32) -> bool {
@@ -195,13 +200,38 @@ fn bands(b: &Border, width: f32, radius: f32) -> Vec<Rect> {
     }
     vec![
         Rect { x, y, w, h: t },
-        Rect { x, y: y + h - t, w, h: t },
+        Rect {
+            x,
+            y: y + h - t,
+            w,
+            h: t,
+        },
         Rect { x, y, w: t, h },
-        Rect { x: x + w - t, y, w: t, h },
+        Rect {
+            x: x + w - t,
+            y,
+            w: t,
+            h,
+        },
         Rect { x, y, w: c, h: c },
-        Rect { x: x + w - c, y, w: c, h: c },
-        Rect { x, y: y + h - c, w: c, h: c },
-        Rect { x: x + w - c, y: y + h - c, w: c, h: c },
+        Rect {
+            x: x + w - c,
+            y,
+            w: c,
+            h: c,
+        },
+        Rect {
+            x,
+            y: y + h - c,
+            w: c,
+            h: c,
+        },
+        Rect {
+            x: x + w - c,
+            y: y + h - c,
+            w: c,
+            h: c,
+        },
     ]
 }
 
@@ -257,7 +287,10 @@ impl App {
         let (conn, screen_num) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
-        let (sw, sh) = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
+        let (sw, sh) = (
+            screen.width_in_pixels as i32,
+            screen.height_in_pixels as i32,
+        );
         let lsb_first = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
 
         // The 32-bit visual is what makes the overlay translucent, and is why a
@@ -301,8 +334,16 @@ impl App {
 
         // Identification, so compositor rules can single the overlay out.
         let props: [(Atom, Atom, &[u8]); 4] = [
-            (AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(), b"xwmborders\0xwmborders\0"),
-            (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), b"xwmborders"),
+            (
+                AtomEnum::WM_CLASS.into(),
+                AtomEnum::STRING.into(),
+                b"xwmborders\0xwmborders\0",
+            ),
+            (
+                AtomEnum::WM_NAME.into(),
+                AtomEnum::STRING.into(),
+                b"xwmborders",
+            ),
             (atoms._NET_WM_NAME, atoms.UTF8_STRING, b"xwmborders"),
             (atoms.WM_WINDOW_ROLE, AtomEnum::STRING.into(), b"xwmborders"),
         ];
@@ -333,11 +374,25 @@ impl App {
         )?;
         conn.flush()?;
 
-        Ok(App { conn, root, win, gc, atoms, cfg, sw, sh, lsb_first, prev: Vec::new() })
+        Ok(App {
+            conn,
+            root,
+            win,
+            gc,
+            atoms,
+            cfg,
+            sw,
+            sh,
+            lsb_first,
+            prev: Vec::new(),
+        })
     }
 
     fn prop32(&self, win: Window, prop: Atom) -> Vec<u32> {
-        match self.conn.get_property(false, win, prop, AtomEnum::ANY, 0, u32::MAX) {
+        match self
+            .conn
+            .get_property(false, win, prop, AtomEnum::ANY, 0, u32::MAX)
+        {
             Ok(cookie) => atoms_of(cookie),
             Err(_) => Vec::new(),
         }
@@ -361,14 +416,24 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| vec![Rect { x: 0, y: 0, w: self.sw, h: self.sh }])
+            .unwrap_or_else(|| {
+                vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: self.sw,
+                    h: self.sh,
+                }]
+            })
     }
 
     /// Every window that should get a border, in draw order (focused last, so it
     /// wins any overlap).
     fn collect(&self) -> Vec<Border> {
         let clients = self.prop32(self.root, self.atoms._NET_CLIENT_LIST);
-        let active = self.prop32(self.root, self.atoms._NET_ACTIVE_WINDOW).first().copied();
+        let active = self
+            .prop32(self.root, self.atoms._NET_ACTIVE_WINDOW)
+            .first()
+            .copied();
 
         // Send every request for every window before reading any reply, so this
         // costs one round trip rather than one per window. Windows can die in
@@ -377,7 +442,9 @@ impl App {
             .iter()
             .filter_map(|&w| {
                 let prop = |atom| {
-                    self.conn.get_property(false, w, atom, AtomEnum::ANY, 0, u32::MAX).ok()
+                    self.conn
+                        .get_property(false, w, atom, AtomEnum::ANY, 0, u32::MAX)
+                        .ok()
                 };
                 Some((
                     w,
@@ -458,7 +525,10 @@ impl App {
     /// one that changed: bands are uploaded whole and would otherwise erase an
     /// overlapping neighbour's border.
     fn paint(&mut self, borders: &[Border], dirty: &[Rect]) -> Result<(), Box<dyn Error>> {
-        let stroke = Stroke { width: self.cfg.width, ..Default::default() };
+        let stroke = Stroke {
+            width: self.cfg.width,
+            ..Default::default()
+        };
         let paint_for = |active: bool| Paint {
             shader: tiny_skia::Shader::SolidColor(if active {
                 self.cfg.active
@@ -471,13 +541,23 @@ impl App {
         let (active_paint, inactive_paint) = (paint_for(true), paint_for(false));
 
         for rect in dirty {
-            let Some(rect) = rect.clamp(self.sw, self.sh) else { continue };
-            let Some(mut pixmap) = Pixmap::new(rect.w as u32, rect.h as u32) else { continue };
+            let Some(rect) = rect.clamp(self.sw, self.sh) else {
+                continue;
+            };
+            let Some(mut pixmap) = Pixmap::new(rect.w as u32, rect.h as u32) else {
+                continue;
+            };
             let shift = Transform::from_translate(-rect.x as f32, -rect.y as f32);
 
             for b in borders {
-                let Some(path) = rounded_rect_path(b, self.cfg.radius) else { continue };
-                let paint = if b.active { &active_paint } else { &inactive_paint };
+                let Some(path) = rounded_rect_path(b, self.cfg.radius) else {
+                    continue;
+                };
+                let paint = if b.active {
+                    &active_paint
+                } else {
+                    &inactive_paint
+                };
                 pixmap.stroke_path(&path, paint, &stroke, shift, None);
             }
 
@@ -512,8 +592,12 @@ impl App {
         }
 
         let dirty: Vec<Rect> = if full {
-            self.conn.clear_area(false, self.win, 0, 0, self.sw as u16, self.sh as u16)?;
-            borders.iter().flat_map(|b| bands(b, self.cfg.width, self.cfg.radius)).collect()
+            self.conn
+                .clear_area(false, self.win, 0, 0, self.sw as u16, self.sh as u16)?;
+            borders
+                .iter()
+                .flat_map(|b| bands(b, self.cfg.width, self.cfg.radius))
+                .collect()
         } else {
             // Both sides of the transition: the old position has to be erased,
             // the new one drawn.
@@ -525,8 +609,9 @@ impl App {
                 .flat_map(|b| bands(b, self.cfg.width, self.cfg.radius))
                 .collect();
             for r in changed.iter().filter_map(|r| r.clamp(self.sw, self.sh)) {
-                self.conn
-                    .clear_area(false, self.win, r.x as i16, r.y as i16, r.w as u16, r.h as u16)?;
+                self.conn.clear_area(
+                    false, self.win, r.x as i16, r.y as i16, r.w as u16, r.h as u16,
+                )?;
             }
             changed
         };
@@ -538,17 +623,88 @@ impl App {
     }
 
     /// An override-redirect window is outside the WM's stacking policy, so
-    /// anything newly mapped lands on top of it until we raise ourselves back.
+    /// anything newly mapped lands on top of it until we raise ourselves back —
+    /// except popup overlays (rofi, dunst), which we stack just below so the
+    /// borders don't shine through them.
+    ///
+    /// The whole stack is rechecked each time, not just what is above us: rofi
+    /// maps before it is sized, so it looks too small to be a popup at
+    /// MapNotify and nothing above us would remain to reconsider.
     fn ensure_on_top(&self) -> Result<(), Box<dyn Error>> {
         let tree = self.conn.query_tree(self.root)?.reply()?;
-        if tree.children.last() != Some(&self.win) {
-            self.conn.configure_window(
-                self.win,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            )?;
-            self.conn.flush()?;
-        }
+        // query_tree reports children bottom-to-top.
+        let Some(idx) = tree.children.iter().position(|&w| w == self.win) else {
+            return Ok(());
+        };
+
+        let aux = match self.lowest_popup(&tree.children)? {
+            Some(w) => {
+                let Some(target) = tree.children.iter().position(|&x| x == w) else {
+                    return Ok(());
+                };
+                // Already directly beneath the popup stack.
+                if idx + 1 == target {
+                    return Ok(());
+                }
+                ConfigureWindowAux::new()
+                    .sibling(w)
+                    .stack_mode(StackMode::BELOW)
+            }
+            // Nothing to stay under, so the top is where we belong.
+            None if idx + 1 == tree.children.len() => return Ok(()),
+            None => ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        };
+        self.conn.configure_window(self.win, &aux)?;
+        self.conn.flush()?;
         Ok(())
+    }
+
+    /// Lowest window we should stay under: a viewable, override-redirect
+    /// overlay big enough to be a real popup. i3 frames and a second copy of
+    /// ourselves are override-redirect too, so they are excluded by class; the
+    /// size floor drops the tiny scratch windows toolkits leave around.
+    fn lowest_popup(&self, children: &[Window]) -> Result<Option<Window>, Box<dyn Error>> {
+        const MIN_POPUP: u16 = 100;
+
+        let pending: Vec<_> = children
+            .iter()
+            .filter(|&&w| w != self.win)
+            .filter_map(|&w| {
+                Some((
+                    w,
+                    self.conn.get_window_attributes(w).ok()?,
+                    self.conn.get_geometry(w).ok()?,
+                    self.conn
+                        .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, u32::MAX)
+                        .ok()?,
+                ))
+            })
+            .collect();
+
+        let mut lowest = None;
+        for (win, attrs, geom, class) in pending {
+            let (Ok(attrs), Ok(geom), Ok(class)) = (attrs.reply(), geom.reply(), class.reply())
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE || !attrs.override_redirect {
+                continue;
+            }
+            if geom.width < MIN_POPUP || geom.height < MIN_POPUP {
+                continue;
+            }
+            // WM_CLASS is "instance\0class\0"; either half naming one is enough.
+            if class
+                .value
+                .split(|&b| b == 0)
+                .any(|s| s == b"i3-frame" || s == b"xwmborders")
+            {
+                continue;
+            }
+            lowest = Some(win);
+            break;
+        }
+        Ok(lowest)
     }
 
     fn run(&mut self) -> Result<(), Box<dyn Error>> {
