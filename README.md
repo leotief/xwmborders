@@ -2,6 +2,10 @@
 
 Rounded borders around **every** window on X11, focused one brighter.
 
+![Two adjacent windows, each with a rounded border following the compositor's
+corner radius — the focused one on the right drawn bright, the unfocused one on
+the left dim](borders.png)
+
 If your WM draws borders and picom rounds your corners, the two fight: picom
 clips the corners off the WM's square border, so you get edges that vanish at
 every corner. This draws the borders itself, in an overlay above everything, so
