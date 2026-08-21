@@ -7,7 +7,7 @@
 
 use std::error::Error;
 
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{BlendMode, Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
@@ -23,6 +23,7 @@ use x11rb::wrapper::ConnectionExt as _;
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_CLIENT_LIST,
+        _NET_CLIENT_LIST_STACKING,
         _NET_ACTIVE_WINDOW,
         _NET_CURRENT_DESKTOP,
         _NET_WM_STATE,
@@ -136,13 +137,18 @@ fn parse_args() -> Result<Config, String> {
 // ---------------------------------------------------------------- geometry
 
 /// A border in root coordinates. These are the *path* coordinates — the stroke
-/// straddles them, extending `width / 2` to either side.
+/// straddles them, extending `width / 2` to either side. `radius` is likewise
+/// the radius of that centreline, rather than the window's outer-corner radius.
 #[derive(Clone, Copy, PartialEq)]
 struct Border {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    radius: f32,
+    /// The client's unadjusted rectangle. Higher windows erase lower borders
+    /// from this area, even if the client itself is translucent.
+    window: Rect,
     active: bool,
 }
 
@@ -174,6 +180,19 @@ impl Rect {
             && y >= self.y as f32
             && y < (self.y + self.h) as f32
     }
+
+    fn intersection(self, other: Rect) -> Option<Rect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        (x1 > x0 && y1 > y0).then_some(Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
 }
 
 /// Every region the stroke of `b` can touch: a thin strip per side plus a square
@@ -183,7 +202,7 @@ impl Rect {
 /// The corner squares are not optional: a rounded corner's arc sweeps diagonally
 /// to `0.29 * radius` from the window edge, far outside a strip only as thick as
 /// the border.
-fn bands(b: &Border, width: f32, radius: f32) -> Vec<Rect> {
+fn bands(b: &Border, width: f32) -> Vec<Rect> {
     let pad = width / 2.0 + 1.0; // a pixel of slack for antialiasing
     let t = (width + 2.0 * pad).ceil() as i32;
     let x = (b.x - pad).floor() as i32;
@@ -191,7 +210,7 @@ fn bands(b: &Border, width: f32, radius: f32) -> Vec<Rect> {
     let w = (b.w + 2.0 * pad).ceil() as i32;
     let h = (b.h + 2.0 * pad).ceil() as i32;
 
-    let r = radius.min(b.w / 2.0).min(b.h / 2.0).max(0.0);
+    let r = b.radius.min(b.w / 2.0).min(b.h / 2.0).max(0.0);
     let c = (r + pad).ceil() as i32 + 1;
 
     // Too small to be worth splitting up.
@@ -235,9 +254,9 @@ fn bands(b: &Border, width: f32, radius: f32) -> Vec<Rect> {
     ]
 }
 
-fn rounded_rect_path(b: &Border, radius: f32) -> Option<tiny_skia::Path> {
+fn rounded_rect_path(b: &Border) -> Option<tiny_skia::Path> {
     let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    let r = b.radius.min(w / 2.0).min(h / 2.0).max(0.0);
     let mut pb = PathBuilder::new();
     if r <= 0.0 {
         pb.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
@@ -255,6 +274,45 @@ fn rounded_rect_path(b: &Border, radius: f32) -> Option<tiny_skia::Path> {
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+/// Build the stroke centreline for a window whose visible outer edge has the
+/// supplied rectangle and corner radius.
+fn border_for_window(window: Border, mode: Mode, width: f32) -> Border {
+    let inset = match mode {
+        Mode::Inside => width / 2.0,
+        Mode::Center => 0.0,
+        Mode::Outside => -width / 2.0,
+    };
+    Border {
+        x: window.x + inset,
+        y: window.y + inset,
+        w: window.w - 2.0 * inset,
+        h: window.h - 2.0 * inset,
+        // A rounded stroke grows its radius by half its width on its outside.
+        // Therefore the centreline must be moved by the same amount as its box.
+        radius: (window.radius - inset).max(0.0),
+        window: window.window,
+        active: window.active,
+    }
+}
+
+/// Regions where a lower border lies beneath a higher client. They must be
+/// repainted as transparent so the overlay does not show through translucent
+/// floating windows.
+fn occlusion_damage(borders: &[Border], width: f32) -> Vec<Rect> {
+    let mut damage = Vec::new();
+    for (index, lower) in borders.iter().enumerate() {
+        let lower_bands = bands(lower, width);
+        for upper in &borders[index + 1..] {
+            damage.extend(
+                lower_bands
+                    .iter()
+                    .filter_map(|band| band.intersection(upper.window)),
+            );
+        }
+    }
+    damage
 }
 
 // ---------------------------------------------------------------- the overlay
@@ -426,10 +484,13 @@ impl App {
             })
     }
 
-    /// Every window that should get a border, in draw order (focused last, so it
-    /// wins any overlap).
+    /// Every window that should get a border, from bottom to top of the client
+    /// stack, so higher clients can hide borders below them.
     fn collect(&self) -> Vec<Border> {
         let clients = self.prop32(self.root, self.atoms._NET_CLIENT_LIST);
+        // EWMH specifies this list from bottom to top. That is the order in
+        // which we have to paint so a higher client can mask borders below it.
+        let stacking = self.prop32(self.root, self.atoms._NET_CLIENT_LIST_STACKING);
         let active = self
             .prop32(self.root, self.atoms._NET_ACTIVE_WINDOW)
             .first()
@@ -484,19 +545,27 @@ impl App {
                 continue;
             }
 
-            // Shift the path so the stroke lands where the mode asks.
-            let inset = match self.cfg.mode {
-                Mode::Inside => self.cfg.width / 2.0,
-                Mode::Center => 0.0,
-                Mode::Outside => -self.cfg.width / 2.0,
-            };
-            out.push(Border {
-                x: coords.dst_x as f32 + inset,
-                y: coords.dst_y as f32 + inset,
-                w: geom.width as f32 - 2.0 * inset,
-                h: geom.height as f32 - 2.0 * inset,
-                active: Some(win) == active,
-            });
+            out.push((
+                win,
+                border_for_window(
+                    Border {
+                        x: coords.dst_x as f32,
+                        y: coords.dst_y as f32,
+                        w: geom.width as f32,
+                        h: geom.height as f32,
+                        radius: self.cfg.radius,
+                        window: Rect {
+                            x: coords.dst_x as i32,
+                            y: coords.dst_y as i32,
+                            w: geom.width as i32,
+                            h: geom.height as i32,
+                        },
+                        active: Some(win) == active,
+                    },
+                    self.cfg.mode,
+                    self.cfg.width,
+                ),
+            ));
         }
 
         // "Alone" is judged per monitor, not per screen: each monitor shows its
@@ -504,7 +573,7 @@ impl App {
         if !self.cfg.draw_alone {
             let monitors = self.monitors();
             // One extra bucket for windows whose centre is off every monitor.
-            let bucket = |b: &Border| {
+            let bucket = |(_, b): &(Window, Border)| {
                 monitors
                     .iter()
                     .position(|m| m.contains_point(b.x + b.w / 2.0, b.y + b.h / 2.0))
@@ -517,8 +586,13 @@ impl App {
             out.retain(|b| counts[bucket(b)] > 1);
         }
 
-        out.sort_by_key(|b| b.active);
-        out
+        out.sort_by_key(|(win, _)| {
+            stacking
+                .iter()
+                .position(|stacked| stacked == win)
+                .unwrap_or(usize::MAX)
+        });
+        out.into_iter().map(|(_, border)| border).collect()
     }
 
     /// Repaint `dirty`. Every border is re-stroked into each band, not just the
@@ -539,6 +613,12 @@ impl App {
             ..Default::default()
         };
         let (active_paint, inactive_paint) = (paint_for(true), paint_for(false));
+        let clear_paint = Paint {
+            shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(0, 0, 0, 0)),
+            blend_mode: BlendMode::Source,
+            anti_alias: false,
+            ..Default::default()
+        };
 
         for rect in dirty {
             let Some(rect) = rect.clamp(self.sw, self.sh) else {
@@ -550,7 +630,21 @@ impl App {
             let shift = Transform::from_translate(-rect.x as f32, -rect.y as f32);
 
             for b in borders {
-                let Some(path) = rounded_rect_path(b, self.cfg.radius) else {
+                // The overlay lives above normal windows. Clear any lower
+                // border where this client sits before drawing this client's
+                // own border, so transparent floating windows cannot reveal
+                // borders belonging to tiled windows underneath them.
+                if let Some(cover) = b.window.intersection(rect) {
+                    if let Some(cover) = tiny_skia::Rect::from_xywh(
+                        (cover.x - rect.x) as f32,
+                        (cover.y - rect.y) as f32,
+                        cover.w as f32,
+                        cover.h as f32,
+                    ) {
+                        pixmap.fill_rect(cover, &clear_paint, Transform::identity(), None);
+                    }
+                }
+                let Some(path) = rounded_rect_path(b) else {
                     continue;
                 };
                 let paint = if b.active {
@@ -594,10 +688,12 @@ impl App {
         let dirty: Vec<Rect> = if full {
             self.conn
                 .clear_area(false, self.win, 0, 0, self.sw as u16, self.sh as u16)?;
-            borders
+            let mut dirty: Vec<_> = borders
                 .iter()
-                .flat_map(|b| bands(b, self.cfg.width, self.cfg.radius))
-                .collect()
+                .flat_map(|b| bands(b, self.cfg.width))
+                .collect();
+            dirty.extend(occlusion_damage(&borders, self.cfg.width));
+            dirty
         } else {
             // Both sides of the transition: the old position has to be erased,
             // the new one drawn.
@@ -606,14 +702,17 @@ impl App {
                 .iter()
                 .filter(|b| !borders.contains(b))
                 .chain(borders.iter().filter(|b| !self.prev.contains(b)))
-                .flat_map(|b| bands(b, self.cfg.width, self.cfg.radius))
+                .flat_map(|b| bands(b, self.cfg.width))
                 .collect();
             for r in changed.iter().filter_map(|r| r.clamp(self.sw, self.sh)) {
                 self.conn.clear_area(
                     false, self.win, r.x as i16, r.y as i16, r.w as u16, r.h as u16,
                 )?;
             }
-            changed
+            let mut dirty = changed;
+            dirty.extend(occlusion_damage(&self.prev, self.cfg.width));
+            dirty.extend(occlusion_damage(&borders, self.cfg.width));
+            dirty
         };
 
         self.paint(&borders, &dirty)?;
@@ -748,7 +847,9 @@ impl App {
                     Event::UnmapNotify(e) if e.window != self.win => redraw = true,
                     Event::DestroyNotify(e) if e.window != self.win => redraw = true,
                     Event::PropertyNotify(e) if e.window == self.root => {
-                        if e.atom == self.atoms._NET_CLIENT_LIST {
+                        if e.atom == self.atoms._NET_CLIENT_LIST
+                            || e.atom == self.atoms._NET_CLIENT_LIST_STACKING
+                        {
                             redraw = true;
                             restack = true;
                         } else if e.atom == self.atoms._NET_ACTIVE_WINDOW
@@ -783,5 +884,71 @@ fn main() {
     if let Err(e) = App::new(cfg).and_then(|mut app| app.run()) {
         eprintln!("xwmborders: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_keeps_the_window_corner_radius_on_the_correct_stroke_edge() {
+        // A 4px stroke around a 20px window corner needs a 2px radius shift
+        // whenever its centreline is shifted by 2px.
+        let window = Border {
+            x: 10.0,
+            y: 20.0,
+            w: 100.0,
+            h: 80.0,
+            radius: 20.0,
+            window: Rect {
+                x: 10,
+                y: 20,
+                w: 100,
+                h: 80,
+            },
+            active: false,
+        };
+        let inside = border_for_window(window, Mode::Inside, 4.0);
+        assert_eq!((inside.x, inside.w, inside.radius), (12.0, 96.0, 18.0));
+
+        let centre = border_for_window(window, Mode::Center, 4.0);
+        assert_eq!((centre.x, centre.w, centre.radius), (10.0, 100.0, 20.0));
+
+        let outside = border_for_window(window, Mode::Outside, 4.0);
+        assert_eq!((outside.x, outside.w, outside.radius), (8.0, 104.0, 22.0));
+    }
+
+    #[test]
+    fn higher_client_marks_lower_border_underneath_it_dirty() {
+        let lower = Border {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            radius: 10.0,
+            window: Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100,
+            },
+            active: false,
+        };
+        let upper = Border {
+            window: Rect {
+                x: 40,
+                y: 0,
+                w: 30,
+                h: 40,
+            },
+            ..lower
+        };
+
+        let dirty = occlusion_damage(&[lower, upper], 4.0);
+        assert!(!dirty.is_empty());
+        assert!(dirty
+            .iter()
+            .all(|rect| upper.window.intersection(*rect) == Some(*rect)));
     }
 }
